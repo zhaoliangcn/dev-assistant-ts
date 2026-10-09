@@ -125,7 +125,86 @@ export function lenientParseArgs(json: string): { args: Record<string, unknown>;
     } catch {
       // 继续
     }
+    // 常见错误④：输出被截断（模型生成中断导致字符串/括号未闭合）——闭合修复
+    const repairedArgs = repairTruncatedJson(json)
+    if (repairedArgs) {
+      return {
+        args: repairedArgs,
+        warning: '工具参数疑似被截断，已自动修复；请避免超长参数',
+      }
+    }
     const msg = e instanceof Error ? e.message : String(e)
     return { args: {}, warning: `工具参数 JSON 解析失败: ${msg}` }
   }
+}
+
+/**
+ * 尝试修复被截断的 JSON（LLM 输出被切断时的典型形态：
+ * 字符串未闭合、括号未闭合、悬空的键/冒号/逗号/转义符）。
+ * 修复成功返回解析后的对象；无法修复返回 null。
+ */
+export function repairTruncatedJson(json: string): Record<string, unknown> | null {
+  const trimmed = json.trim()
+  const objStart = trimmed.indexOf('{')
+  const arrStart = trimmed.indexOf('[')
+  const start =
+    objStart === -1 ? arrStart : arrStart === -1 ? objStart : Math.min(objStart, arrStart)
+  if (start === -1) return null
+  const s = trimmed.slice(start)
+
+  // 扫描：跟踪字符串/转义状态与未闭合括号栈
+  const stack: string[] = []
+  let inString = false
+  let escaped = false
+  for (const ch of s) {
+    if (escaped) {
+      escaped = false
+    } else if (inString) {
+      if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+    } else if (ch === '"') {
+      inString = true
+    } else if (ch === '{' || ch === '[') {
+      stack.push(ch)
+    } else if (ch === '}' || ch === ']') {
+      stack.pop()
+    }
+  }
+
+  let repaired = s
+  if (escaped) repaired += '\\' // 末尾悬挂转义符
+  if (inString) repaired += '"' // 未闭合字符串
+  const t = repaired.trimEnd()
+  if (t.endsWith(':')) repaired = `${t} ""` // 悬空冒号（键无值）
+  else if (t.endsWith(',')) repaired = t.slice(0, -1) // 悬空逗号
+  else if (/\{\s*"[^"]*"\s*$/.test(t) || /,\s*"[^"]*"\s*$/.test(t)) {
+    repaired = `${t}: ""` // 悬空键（无冒号）
+  }
+  while (stack.length > 0) repaired += stack.pop() === '{' ? '}' : ']' // 闭合括号
+
+  try {
+    const parsed: unknown = JSON.parse(repaired)
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 确保工具参数是合法的 JSON 对象字符串（回注上下文/发回服务端前用）：
+ * 合法对象原样返回；非法时尝试截断修复；仍失败回退空对象。
+ * 非法参数一旦进入消息历史，下一轮请求会被服务端拒绝（HTTP 500）。
+ */
+export function ensureValidArgsJson(args: string): string {
+  if (!args || !args.trim()) return '{}'
+  try {
+    const parsed: unknown = JSON.parse(args)
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) return args
+  } catch {
+    // 落入修复
+  }
+  return JSON.stringify(repairTruncatedJson(args) ?? {})
 }

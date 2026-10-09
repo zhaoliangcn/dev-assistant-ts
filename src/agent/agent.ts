@@ -15,6 +15,7 @@ import type { Memory } from './memory.js'
 import type { SchedulerEngine } from '../scheduler/engine.js'
 import { approvalScopeKey, evaluateTool as evaluateForAgent } from '../security/policy.js'
 import { isFinishCall } from '../tools/meta/finish.js'
+import { ensureValidArgsJson } from '../tools/common.js'
 import { AppError } from '../utils/error.js'
 import { log } from '../utils/logger.js'
 
@@ -284,6 +285,15 @@ export class Agent {
 
       // 4. 有工具调用 → 执行
       if (pendingToolCalls.length > 0) {
+        // 参数净化：流式输出被截断时 arguments 可能是非法 JSON，
+        // 不修复就入历史会让下一轮请求被服务端拒绝（畸形 tool_call arguments → HTTP 500）
+        for (const call of pendingToolCalls) {
+          const fixed = ensureValidArgsJson(call.function.arguments)
+          if (fixed !== call.function.arguments) {
+            this.emit({ kind: 'status', content: `工具 ${call.function.name} 的参数 JSON 不完整，已自动修复` })
+          }
+          call.function.arguments = fixed
+        }
         this.context.appendAssistant(finalText, pendingToolCalls)
         if (finalText) {
           store.append({ type: 'assistant_message', timestamp: nowIso(), sessionId: this.sessionId, content: finalText })

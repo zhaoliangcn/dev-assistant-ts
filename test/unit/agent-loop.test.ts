@@ -73,6 +73,16 @@ function sseToolCall(id: string, name: string, args: object): string {
   ].join('\n')
 }
 
+/** SSE 工具调用（arguments 为原始字符串，模拟被截断的非法 JSON 参数） */
+function sseToolCallRawArgs(id: string, name: string, rawArgs: string): string {
+  return [
+    `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id, function: { name, arguments: '' } }] } }] })}`,
+    `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: rawArgs } }] } }] })}`,
+    'data: [DONE]',
+    '',
+  ].join('\n')
+}
+
 async function makeAgent(opts: {
   server: { url: string }
   maxIterations?: number
@@ -490,6 +500,80 @@ describe('Agent 主循环', () => {
     // 第一轮无工具 → 直接结束（只有 1 轮），usage 来自第一轮
     expect(result.usage.totalTokens).toBe(150)
     expect(result.iterations).toBe(1)
+
+    await llm.close()
+    await new Promise<void>((resolve) => http.close(() => resolve()))
+  })
+
+  it('工具参数被截断（非法 JSON）→ 自动修复后照常执行，历史不毒化', async () => {
+    const { createServer } = await import('node:http')
+    const { once } = await import('node:events')
+    // 脚本：第 1 轮 read_file 的 arguments 被截断（字符串未闭合）；第 2 轮 finish
+    const script = [
+      sseToolCallRawArgs('c1', 'read_file', '{"path": "data.txt'),
+      sseToolCall('c2', 'finish', { message: '任务完成' }),
+    ]
+    const bodies: string[] = []
+    let call = 0
+    const http = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        bodies.push(Buffer.concat(chunks).toString('utf8'))
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(script[Math.min(call++, script.length - 1)]!)
+      })
+    })
+    await once(http.listen(0, '127.0.0.1'), 'listening')
+    const addr = http.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+
+    const cfg: ProviderConfig = { name: 'mock', provider: 'openai', apiUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' }
+    const llm = new LlmClient([cfg])
+    const tools = new ToolRegistry()
+    tools.register(readFileSpec, readFileHandler)
+    tools.register(finishSpec, finishHandler)
+    const store = new SessionStore(workDir)
+    const approval = new ApprovalManager(async () => true)
+    approval.setDisabled(true)
+
+    const events: AgentEvent[] = []
+    const agent = new Agent({
+      llm,
+      tools,
+      sessionStore: store,
+      approval,
+      workingDir: workDir,
+      maxIterations: 5,
+      systemPrompt: '测试',
+      onEvent: (e) => events.push(e),
+    })
+    agent.setCache(new ReadCache())
+
+    const result = await agent.run('读取 data.txt')
+    expect(result.finished).toBe(true)
+    expect(result.message).toBe('任务完成')
+
+    // 修复生效：read_file 实际读到了文件（参数 JSON 已闭合）
+    const readCall = events.find((e) => e.kind === 'toolCall' && e.call.function.name === 'read_file')
+    expect(readCall).toBeDefined()
+    if (readCall && readCall.kind === 'toolCall') {
+      expect(readCall.call.function.arguments).toBe('{"path":"data.txt"}')
+    }
+    const readResult = events.find((e) => e.kind === 'toolResult' && e.name === 'read_file')
+    expect(readResult).toBeDefined()
+    if (readResult && readResult.kind === 'toolResult') {
+      expect(readResult.result.success).toBe(true)
+      expect(readResult.result.content).toContain('content-abc')
+    }
+
+    // 有修复提示事件
+    expect(events.some((e) => e.kind === 'status' && e.content.includes('已自动修复'))).toBe(true)
+
+    // 历史不毒化：第 2 轮请求中的 tool_call arguments 必须是合法 JSON
+    const second = JSON.parse(bodies[1]!) as { messages: Array<{ tool_calls?: Array<{ function: { arguments: string } }> }> }
+    const argsInHistory = second.messages.flatMap((m) => m.tool_calls ?? []).map((c) => c.function.arguments)
+    expect(argsInHistory).toContain('{"path":"data.txt"}')
 
     await llm.close()
     await new Promise<void>((resolve) => http.close(() => resolve()))

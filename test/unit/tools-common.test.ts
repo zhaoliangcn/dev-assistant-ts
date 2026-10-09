@@ -5,7 +5,9 @@ import {
   argObject,
   argString,
   argStringArray,
+  ensureValidArgsJson,
   lenientParseArgs,
+  repairTruncatedJson,
 } from '../../src/tools/common.js'
 
 /** lenientParseArgs 兜底路径 + 宽容取值函数。 */
@@ -66,6 +68,53 @@ describe('lenientParseArgs', () => {
     const { args, warning } = lenientParseArgs('"note": "hello, world: foo"')
     expect(args).toEqual({ note: 'hello, world: foo' })
     expect(warning).toContain('外层花括号')
+  })
+
+  it('输出被截断（字符串未闭合）自动闭合修复', () => {
+    // DevWorkbench 会话实况：finish 的 message 生成中断导致 JSON 字符串未闭合
+    const { args, warning } = lenientParseArgs(
+      '{"message": "已阅读 README.md，内容概览：\\n\\n**项目：DevWorkbench** — 一站式开发者工作台（Electron 应',
+    )
+    expect(args.message).toContain('已阅读 README.md')
+    expect(warning).toContain('截断')
+  })
+})
+
+describe('repairTruncatedJson / ensureValidArgsJson（截断参数修复）', () => {
+  it('未闭合字符串自动闭合', () => {
+    expect(repairTruncatedJson('{"a": "b')).toEqual({ a: 'b' })
+  })
+
+  it('悬空冒号/逗号/键自动补全', () => {
+    expect(repairTruncatedJson('{"a":')).toEqual({ a: '' })
+    expect(repairTruncatedJson('{"a": 1,')).toEqual({ a: 1 })
+    expect(repairTruncatedJson('{"a": 1, "b"')).toEqual({ a: 1, b: '' })
+  })
+
+  it('嵌套括号未闭合自动闭合', () => {
+    expect(repairTruncatedJson('{"a": {"b": [1, 2')).toEqual({ a: { b: [1, 2] } })
+  })
+
+  it('字符串内未闭合的花括号不会被误闭合', () => {
+    expect(repairTruncatedJson('{"note": "use {curly} braces')).toEqual({
+      note: 'use {curly} braces',
+    })
+  })
+
+  it('末尾悬挂转义符修复', () => {
+    expect(repairTruncatedJson('{"a": "x\\')).toEqual({ a: 'x\\' })
+  })
+
+  it('无括号的彻底非法输入返回 null', () => {
+    expect(repairTruncatedJson('随便什么')).toBeNull()
+    expect(repairTruncatedJson('')).toBeNull()
+  })
+
+  it('ensureValidArgsJson：合法原样返回、非法修复、彻底失败回退空对象', () => {
+    expect(ensureValidArgsJson('{"a": 1}')).toBe('{"a": 1}')
+    expect(ensureValidArgsJson('{"a": "b')).toBe('{"a":"b"}')
+    expect(ensureValidArgsJson('不是 JSON')).toBe('{}')
+    expect(ensureValidArgsJson('')).toBe('{}')
   })
 })
 
