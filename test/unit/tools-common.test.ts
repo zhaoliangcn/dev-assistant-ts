@@ -192,6 +192,12 @@ describe('repairPairSequence（裸键值对分隔符扫描修复）', () => {
   it('字符串内的分隔符不误伤', () => {
     expect(JSON.parse(`{${repairPairSequence('"a": "x: y; z, w"')}}`)).toEqual({ a: 'x: y; z, w' })
   })
+
+  it('前导逗号剥离（首对键值被丢弃的残骸）', () => {
+    // list_directory 实况：模型丢了第一对键值但留下前导逗号，`, "depth": 2`
+    expect(JSON.parse(`{${repairPairSequence(', "depth": 2')}}`)).toEqual({ depth: 2 })
+    expect(JSON.parse(`{${repairPairSequence(',"depth":"2",')}}`)).toEqual({ depth: '2' })
+  })
 })
 
 describe('宽容取值函数', () => {

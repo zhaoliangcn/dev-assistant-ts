@@ -161,6 +161,7 @@ export function lenientParseArgs(json: string): { args: Record<string, unknown>;
  * - 对间漏逗号：`"keywords": ["a"] "tags": ["b"]`
  * - 分号分隔：`"keywords": ["a"]; "tags": ["b"]`
  * - 悬空尾逗号：`"keywords": ["a"],`
+ * - 前导逗号（首对键值被丢弃）：`, "depth": 2`
  * - 键未加引号：`keywords: ["a"]`
  * - 数组元素漏逗号：`[1 2]`
  *
@@ -168,7 +169,9 @@ export function lenientParseArgs(json: string): { args: Record<string, unknown>;
  * （引号内的冒号/分号/逗号一律不动）；修复结果由调用方 JSON.parse 验证。
  * 输入应为无外层花括号的键值对序列（调用前已剥离围栏与空白）。
  */
-export function repairPairSequence(body: string): string {
+export function repairPairSequence(rawBody: string): string {
+  // 前导逗号/分号（首对键值被丢弃的残骸）必为语法错误，直接剥离
+  const body = rawBody.replace(/^[,;\s]+/, '')
   let out = ''
   let inString = false
   let escaped = false
