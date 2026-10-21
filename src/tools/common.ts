@@ -8,6 +8,8 @@
  * - 多余的空格 / null
  * - 漏写外层花括号，输出裸键值对（如 `"target": "整个仓库"`）
  * - 键未加引号（如 `target: "整个仓库"`）
+ * - 裸键值对伴生分隔符畸形：对间漏逗号 / 分号分隔 / 悬空尾逗号
+ *   （如 `"keywords": ["a"] "tags": ["b"]`）
  *
  * 本模块提供一组容错取值函数，避免 Agent 因参数形状问题反复失败。
  */
@@ -125,6 +127,22 @@ export function lenientParseArgs(json: string): { args: Record<string, unknown>;
     } catch {
       // 继续
     }
+    // 常见错误⑤：裸键值对的伴生分隔符畸形 —— 对间漏逗号（`"a": 1 "b": 2`）、
+    // 分号分隔（`"a": 1; "b": 2`）、悬空尾逗号（`"a": 1,`）、数组元素漏逗号（`[1 2]`）、
+    // 裸键与上述复合（`keywords: ["a"] tags: ["b"]`）。扫描器字符串感知（引号内的
+    // 冒号/分号/逗号不动），输出仍经 JSON.parse 验证，失败则落入截断修复。
+    const pairFixed = repairPairSequence(cleaned)
+    try {
+      const parsed = JSON.parse(`{${pairFixed}}`)
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        return {
+          args: parsed as Record<string, unknown>,
+          warning: '工具参数为裸键值对序列（缺外层花括号/逗号），已自动修复；请直接输出标准 JSON 对象',
+        }
+      }
+    } catch {
+      // 继续
+    }
     // 常见错误④：输出被截断（模型生成中断导致字符串/括号未闭合）——闭合修复
     const repairedArgs = repairTruncatedJson(json)
     if (repairedArgs) {
@@ -136,6 +154,100 @@ export function lenientParseArgs(json: string): { args: Record<string, unknown>;
     const msg = e instanceof Error ? e.message : String(e)
     return { args: {}, warning: `工具参数 JSON 解析失败: ${msg}` }
   }
+}
+
+/**
+ * 修复"裸键值对序列"的分隔符畸形（LLM 漏写外层花括号时的伴生形态）：
+ * - 对间漏逗号：`"keywords": ["a"] "tags": ["b"]`
+ * - 分号分隔：`"keywords": ["a"]; "tags": ["b"]`
+ * - 悬空尾逗号：`"keywords": ["a"],`
+ * - 键未加引号：`keywords: ["a"]`
+ * - 数组元素漏逗号：`[1 2]`
+ *
+ * 逐字符扫描，跟踪字符串/转义状态，仅在"位置安全"处插入/替换分隔符
+ * （引号内的冒号/分号/逗号一律不动）；修复结果由调用方 JSON.parse 验证。
+ * 输入应为无外层花括号的键值对序列（调用前已剥离围栏与空白）。
+ */
+export function repairPairSequence(body: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+  /** 刚完成一个完整值（字符串/数字/字面量/闭括号），处于"等分隔符"位置 */
+  let afterValue = false
+
+  for (let i = 0; i < body.length; i++) {
+    const ch = body.charAt(i)
+
+    if (inString) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') {
+        inString = false
+        afterValue = true // 暂记为值；若随后是冒号（键位置）由 ':' 分支复位
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      if (afterValue) out += ',' // 值后直接跟引号：对间漏逗号，补上
+      out += ch
+      inString = true
+      escaped = false
+      continue
+    }
+
+    if (ch === '{' || ch === '[') {
+      if (afterValue) out += ','
+      out += ch
+      afterValue = false
+      continue
+    }
+
+    if (ch === '}' || ch === ']') {
+      out = out.replace(/,\s*$/, '') // 悬空尾逗号（闭括号前）
+      out += ch
+      afterValue = true
+      continue
+    }
+
+    if (ch === ':') {
+      out += ch
+      afterValue = false
+      continue
+    }
+
+    if (ch === ',') {
+      out += ch
+      afterValue = false
+      continue
+    }
+
+    if (ch === ';') {
+      out += afterValue ? ',' : ch // 分隔位置的分号当逗号
+      afterValue = false
+      continue
+    }
+
+    if (/\s/.test(ch)) {
+      out += ch
+      continue
+    }
+
+    // 裸 token：数字 / true / false / null / 未加引号的键
+    let j = i
+    while (j < body.length && !/[\s,;:{}[\]"]/.test(body.charAt(j))) j++
+    const token = body.slice(i, j)
+    let k = j
+    while (k < body.length && /\s/.test(body.charAt(k))) k++
+    const isKey = k < body.length && body.charAt(k) === ':'
+    if (afterValue) out += ','
+    out += isKey ? `"${token}"` : token
+    afterValue = !isKey
+    i = j - 1
+  }
+
+  return out.replace(/,\s*$/, '') // 末尾悬空逗号（包花括号后必为语法错误）
 }
 
 /**
@@ -195,7 +307,8 @@ export function repairTruncatedJson(json: string): Record<string, unknown> | nul
 
 /**
  * 确保工具参数是合法的 JSON 对象字符串（回注上下文/发回服务端前用）：
- * 合法对象原样返回；非法时尝试截断修复；仍失败回退空对象。
+ * 合法对象原样返回；非法时先试裸键值对序列修复（保留真实参数），再试截断修复；
+ * 仍失败回退空对象。
  * 非法参数一旦进入消息历史，下一轮请求会被服务端拒绝（HTTP 500）。
  */
 export function ensureValidArgsJson(args: string): string {
@@ -205,6 +318,16 @@ export function ensureValidArgsJson(args: string): string {
     if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) return args
   } catch {
     // 落入修复
+  }
+  // 裸键值对序列修复（对间漏逗号/分号/尾逗号/裸键），恢复出真实参数而非整体丢弃
+  try {
+    const cleaned = args.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+    const parsed: unknown = JSON.parse(`{${repairPairSequence(cleaned)}}`)
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return JSON.stringify(parsed)
+    }
+  } catch {
+    // 落入截断修复
   }
   return JSON.stringify(repairTruncatedJson(args) ?? {})
 }

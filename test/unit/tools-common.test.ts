@@ -7,6 +7,7 @@ import {
   argStringArray,
   ensureValidArgsJson,
   lenientParseArgs,
+  repairPairSequence,
   repairTruncatedJson,
 } from '../../src/tools/common.js'
 
@@ -55,6 +56,50 @@ describe('lenientParseArgs', () => {
     const { args, warning } = lenientParseArgs('target: "整个仓库"')
     expect(args).toEqual({ target: '整个仓库' })
     expect(warning).toContain('引号')
+  })
+
+  it('裸键值对对间漏逗号自动修复 —— kb_query 实际踩中 case', () => {
+    // LLM 输出 `"keywords": [...] "tags": [...]`（缺外层花括号且对间漏逗号），
+    // 兜底②的补花括号修复不了，落第⑤分支扫描补逗号
+    const { args, warning } = lenientParseArgs('"keywords": ["程序员计算器"] "tags": ["工具箱"]')
+    expect(args).toEqual({ keywords: ['程序员计算器'], tags: ['工具箱'] })
+    expect(warning).toContain('裸键值对序列')
+  })
+
+  it('悬空尾逗号自动修复（包花括号后必为语法错误）', () => {
+    const { args } = lenientParseArgs('"keywords": ["计算器"],')
+    expect(args).toEqual({ keywords: ['计算器'] })
+  })
+
+  it('分号分隔自动修复', () => {
+    const { args } = lenientParseArgs('"keywords": ["a"]; "limit": 5')
+    expect(args).toEqual({ keywords: ['a'], limit: 5 })
+  })
+
+  it('裸键 + 对间漏逗号复合畸形自动修复', () => {
+    const { args, warning } = lenientParseArgs('keywords: ["a"] tags: ["b"]')
+    expect(args).toEqual({ keywords: ['a'], tags: ['b'] })
+    expect(warning).toContain('裸键值对序列')
+  })
+
+  it('多行裸键值对对间漏逗号自动修复', () => {
+    const { args } = lenientParseArgs('"keywords": ["计算器"]\n"limit": 5')
+    expect(args).toEqual({ keywords: ['计算器'], limit: 5 })
+  })
+
+  it('数组元素漏逗号自动修复', () => {
+    const { args } = lenientParseArgs('"nums": [1 2 3]')
+    expect(args).toEqual({ nums: [1, 2, 3] })
+  })
+
+  it('字符串内的冒号/分号/逗号不会被扫描修复误伤', () => {
+    const { args } = lenientParseArgs('"note": "a: b; c, d" "k": 1')
+    expect(args).toEqual({ note: 'a: b; c, d', k: 1 })
+  })
+
+  it('嵌套对象值后接下一对自动补逗号', () => {
+    const { args } = lenientParseArgs('"meta": {"deep": 1} "a": 2')
+    expect(args).toEqual({ meta: { deep: 1 }, a: 2 })
   })
 
   it('彻底非法的输入返回解析失败警告', () => {
@@ -115,6 +160,37 @@ describe('repairTruncatedJson / ensureValidArgsJson（截断参数修复）', ()
     expect(ensureValidArgsJson('{"a": "b')).toBe('{"a":"b"}')
     expect(ensureValidArgsJson('不是 JSON')).toBe('{}')
     expect(ensureValidArgsJson('')).toBe('{}')
+  })
+
+  it('ensureValidArgsJson：裸键值对伴生畸形恢复真实参数（而非整体丢弃为 {}）', () => {
+    // DevWorkbench + llama-server 实况：畸形 arguments 入历史后下一轮请求被拒（HTTP 500）
+    expect(ensureValidArgsJson('"keywords": ["a"] "tags": ["b"]')).toBe(
+      JSON.stringify({ keywords: ['a'], tags: ['b'] }),
+    )
+    expect(ensureValidArgsJson('"keywords": ["计算器"],')).toBe(JSON.stringify({ keywords: ['计算器'] }))
+  })
+})
+
+describe('repairPairSequence（裸键值对分隔符扫描修复）', () => {
+  it('对间漏逗号补逗号', () => {
+    expect(JSON.parse(`{${repairPairSequence('"a": 1 "b": 2')}}`)).toEqual({ a: 1, b: 2 })
+  })
+
+  it('分号分隔替换为逗号', () => {
+    expect(JSON.parse(`{${repairPairSequence('"a": 1; "b": 2')}}`)).toEqual({ a: 1, b: 2 })
+  })
+
+  it('键未加引号补引号（含中文键）', () => {
+    expect(JSON.parse(`{${repairPairSequence('目标: "整个仓库"')}}`)).toEqual({ 目标: '整个仓库' })
+  })
+
+  it('末尾悬空逗号去除', () => {
+    expect(JSON.parse(`{${repairPairSequence('"a": 1,')}}`)).toEqual({ a: 1 })
+    expect(JSON.parse(`{${repairPairSequence('"a": [1, 2], "b": 3,')}}`)).toEqual({ a: [1, 2], b: 3 })
+  })
+
+  it('字符串内的分隔符不误伤', () => {
+    expect(JSON.parse(`{${repairPairSequence('"a": "x: y; z, w"')}}`)).toEqual({ a: 'x: y; z, w' })
   })
 })
 
