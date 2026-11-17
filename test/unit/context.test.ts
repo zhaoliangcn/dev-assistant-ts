@@ -160,7 +160,8 @@ describe('buildSystemPrompt', () => {
     const p = buildSystemPrompt({ workingDir: '/proj', platform: 'linux' })
     expect(p).toContain('/proj')
     expect(p).toContain('linux')
-    expect(p).toContain('工具使用规范')
+    expect(p).toContain('核心原则')
+    expect(p).toContain('特殊工具说明')
     expect(p).toContain('finish')
   })
 

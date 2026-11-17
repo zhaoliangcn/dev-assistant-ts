@@ -9,6 +9,7 @@ import { HookManager } from './hooks/manager.js'
 import { Agent, type AgentEvent, type AgentResult } from './agent/agent.js'
 import { Memory } from './agent/memory.js'
 import { buildSystemPrompt, type PromptContext } from './prompt.js'
+import { collectEnvInfo } from './env-info.js'
 import { loadHooksConfig } from './hooks/config.js'
 import { loadSkills, skillsToPromptSection, skillsToSummary } from './skills/index.js'
 import { SchedulerEngine } from './scheduler/engine.js'
@@ -197,6 +198,7 @@ export class App {
       platform: process.platform,
       sessionId: sessionStore.sessionId,
       approvalEnabled: opts.approvalEnabled ?? true,
+      env: collectEnvInfo(),
       skills: opts.skills ?? skillsToSummary(skills),
       memory: memory.size > 0 ? memory.all().map((e) => e.content) : undefined,
       extraInstructions: skillsToPromptSection(skills) ? [skillsToPromptSection(skills)!] : undefined,
