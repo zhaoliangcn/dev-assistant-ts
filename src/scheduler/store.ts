@@ -1,7 +1,8 @@
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { nowIso } from '../persist/events.js'
+import { atomicWrite } from '../utils/atomic-write.js'
 import type { ScheduledTask, TaskLogEntry, ScheduledTasksFile, TaskSchedule } from './types.js'
 
 /**
@@ -121,7 +122,7 @@ export class ScheduledTaskStore {
 
   private async persist(): Promise<void> {
     const data: ScheduledTasksFile = { tasks: this.tasks, logs: this.logs }
-    await mkdir(path.dirname(this.file), { recursive: true })
-    await writeFile(this.file, JSON.stringify(data, null, 2), 'utf8')
+    // 原子写：进程崩溃时不会留下半截 JSON 导致任务与日志全部丢失
+    await atomicWrite(this.file, JSON.stringify(data, null, 2))
   }
 }

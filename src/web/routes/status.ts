@@ -1,5 +1,5 @@
 import { Router, type Request, type Response } from 'express'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { parseModelsConfig, DEFAULT_CONFIG_NAME } from '../../config/index.js'
 import { AppError } from '../../utils/error.js'
@@ -48,9 +48,14 @@ export function statusRouter(deps: StatusRouterDeps): Router {
   const router = Router()
   const configPath = path.resolve(deps.workingDir, DEFAULT_CONFIG_NAME)
 
-  function readConfig(): Array<Record<string, unknown>> {
-    if (!existsSync(configPath)) return []
-    return readFileSync(configPath, 'utf8').match(/\[\[models\]\][\s\S]*?(?=\n\[\[models\]\]|\n*$)/g)?.map((block) => {
+  async function readConfig(): Promise<Array<Record<string, unknown>>> {
+    let text: string
+    try {
+      text = await readFile(configPath, 'utf8')
+    } catch {
+      return []
+    }
+    return text.match(/\[\[models\]\][\s\S]*?(?=\n\[\[models\]\]|\n*$)/g)?.map((block) => {
       const t: Record<string, unknown> = {}
       for (const line of block.split('\n')) {
         const m = line.match(/^([a-z_]+)\s*=\s*(.+)$/)
@@ -69,23 +74,23 @@ export function statusRouter(deps: StatusRouterDeps): Router {
     }) ?? []
   }
 
-  function writeConfig(models: Array<Record<string, unknown>>): void {
-    writeFileSync(configPath, modelsToToml(models), 'utf8')
+  async function writeConfig(models: Array<Record<string, unknown>>): Promise<void> {
+    await writeFile(configPath, modelsToToml(models), 'utf8')
   }
 
   router.get('/status', (_req: Request, res: Response) => {
     res.json({ ok: true, ...deps.snapshot() })
   })
 
-  router.get('/models', (_req: Request, res: Response) => {
-    const models = readConfig().map((m) => ({
+  router.get('/models', async (_req: Request, res: Response) => {
+    const models = (await readConfig()).map((m) => ({
       ...m,
       api_key: m.api_key !== undefined ? '***' : undefined,
     }))
     res.json({ models })
   })
 
-  router.post('/models', (req: Request, res: Response) => {
+  router.post('/models', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown>
     const name = typeof body.name === 'string' ? body.name.trim() : ''
     const model = typeof body.model === 'string' ? body.model.trim() : ''
@@ -93,7 +98,7 @@ export function statusRouter(deps: StatusRouterDeps): Router {
       res.status(400).json({ error: 'name 与 model 必填' })
       return
     }
-    const models = readConfig()
+    const models = await readConfig()
     if (models.some((m) => m.name === name)) {
       res.status(409).json({ error: `模型 ${name} 已存在` })
       return
@@ -113,7 +118,7 @@ export function statusRouter(deps: StatusRouterDeps): Router {
     try {
       // 写前校验（parse 一次确保合法）
       parseModelsConfig(modelsToToml(models))
-      writeConfig(models)
+      await writeConfig(models)
     } catch (e) {
       res.status(400).json({ error: e instanceof AppError ? e.message : String(e) })
       return
@@ -122,8 +127,8 @@ export function statusRouter(deps: StatusRouterDeps): Router {
     res.json({ ok: true, name })
   })
 
-  router.delete('/models/:name', (req: Request, res: Response) => {
-    const models = readConfig()
+  router.delete('/models/:name', async (req: Request, res: Response) => {
+    const models = await readConfig()
     const next = models.filter((m) => m.name !== req.params.name)
     if (next.length === models.length) {
       res.status(404).json({ error: `模型不存在: ${req.params.name}` })
@@ -133,7 +138,7 @@ export function statusRouter(deps: StatusRouterDeps): Router {
       res.status(400).json({ error: '至少保留一个模型条目' })
       return
     }
-    writeConfig(next)
+    await writeConfig(next)
     log.info('Web 删除模型', { name: req.params.name })
     res.json({ ok: true, deleted: req.params.name })
   })

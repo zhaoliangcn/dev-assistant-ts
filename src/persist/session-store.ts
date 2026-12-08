@@ -1,4 +1,5 @@
-import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
@@ -139,8 +140,8 @@ export class SessionStore {
     return events
   }
 
-  /** 删除会话文件 */
-  static deleteSession(file: string): void {
-    if (existsSync(file)) unlinkSync(file)
+  /** 删除会话文件（异步，避免阻塞事件循环） */
+  static async deleteSession(file: string): Promise<void> {
+    await unlink(file).catch(() => undefined)
   }
 }

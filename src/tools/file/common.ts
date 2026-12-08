@@ -1,4 +1,4 @@
-import fs from 'node:fs'
+import fs, { type Stats } from 'node:fs'
 import path from 'node:path'
 
 /**
@@ -19,7 +19,10 @@ export function isInsideWorkDir(root: string, resolved: string): boolean {
  * 绝对路径仅当解析后仍落在 workingDir 内时放行（允许工具结果里回传的
  * 绝对路径被正常往返使用）；`..` 穿越、其他盘符、盘相对路径（如 `C:foo`）、
  * UNC 一律抛错——文件工具是模型能力的围栏，模型输出不可信。
- * 已存在的路径会做 realpath 二次校验，拦截 workingDir 内符号链接指向外部的逃逸。
+ *
+ * 符号链接逐段解析（fail-closed）：已存在路径经 realpath 校验；父目录是符号链接
+ * 而目标文件尚不存在时同样拦截；断链无法判定指向时直接拒绝，避免
+ * `write_file("link/new.txt")` 经链接写到工作目录之外。
  *
  * 抛错由 registry.execute 统一包装为失败 ToolResult（errorCategory: permanent）。
  */
@@ -30,19 +33,52 @@ export function resolveInWorkDir(workingDir: string, p: string): string {
   const root = path.resolve(workingDir)
   const resolved = path.isAbsolute(p) ? path.normalize(p) : path.resolve(root, p)
 
-  // 词法校验（拦 ../ 与盘符切换）+ realpath 校验（拦符号链接逃逸；路径尚不存在时跳过）
+  // 词法校验（拦 ../ 与盘符切换）
   if (!isInsideWorkDir(root, resolved)) {
     throw new Error(`路径越界: ${p} 不在工作目录 ${root} 内（文件工具仅允许访问工作目录之内）`)
   }
+
+  let realRoot: string
   try {
-    const realRoot = fs.realpathSync(root)
-    const realResolved = fs.realpathSync(resolved)
-    if (!isInsideWorkDir(realRoot, realResolved)) {
-      throw new Error(`路径越界: ${p}（经符号链接解析后指向工作目录之外）`)
+    realRoot = fs.realpathSync(root)
+  } catch {
+    throw new Error(`路径越界: ${p}（工作目录不可访问）`)
+  }
+
+  // 逐段解析：任一已存在段落是符号链接时 realpath 后再校验，断链直接拒绝
+  const rel = path.relative(root, resolved)
+  const parts = rel === '' ? [] : rel.split(path.sep).filter((s) => s.length > 0 && s !== '.')
+  let current = realRoot
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]!)
+    let stat: Stats
+    try {
+      stat = fs.lstatSync(current)
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+        // 该段及其后尚不存在：前面的段已解析且仍在工作目录内，可安全新建
+        current = path.join(current, ...parts.slice(i + 1))
+        break
+      }
+      throw new Error(`路径越界: ${p}（无法检查路径）`)
     }
-  } catch (e) {
-    if (e instanceof Error && e.message.startsWith('路径越界')) throw e
-    // ENOENT 等：新建文件的路径尚不存在，词法校验已通过即可
+    if (stat.isSymbolicLink()) {
+      let realLink: string
+      try {
+        realLink = fs.realpathSync(current)
+      } catch {
+        // 断链：无法确定最终落点，fail-closed
+        throw new Error(`路径越界: ${p}（符号链接无法安全解析）`)
+      }
+      if (!isInsideWorkDir(realRoot, realLink)) {
+        throw new Error(`路径越界: ${p}（经符号链接解析后指向工作目录之外）`)
+      }
+      current = realLink
+    }
+  }
+
+  if (!isInsideWorkDir(realRoot, current)) {
+    throw new Error(`路径越界: ${p}（经符号链接解析后指向工作目录之外）`)
   }
   return resolved
 }

@@ -103,8 +103,8 @@ export function approvalScopeKey(spec: ToolSpec, args: Record<string, unknown>):
 
 /** 直接判为 critical 的命令模式 */
 const CRITICAL_PATTERNS: RegExp[] = [
-  /\brm\s+(-[a-z]*[rf][a-z]*\s+)+/, // rm -rf / rm -fr
-  /\brm\s+--recursive\b/,
+  // rm 带递归/强制选项：任意顺序、长短选项、选项可位于操作数之后
+  /\brm\s+(?:[^\n;&|]*\s)?(?:--recursive|--force|-[a-zA-Z]{0,4}[rRf][a-zA-Z]{0,3})(?=\s|$)/,
   />\s*\/dev\//,
   /\bmkfs(\.\w+)?\b/,
   /\bdd\b[^\n]*\bof=/,

@@ -5,19 +5,33 @@ import { sessionsRouter } from './routes/sessions.js'
 import { filesRouter } from './routes/files.js'
 import { skillsRouter } from './routes/skills.js'
 import { indexPageHandler, staticFileHandler } from './static.js'
+import { buildAllowedHosts, hostOriginGuard } from './guard.js'
 
 /**
  * 路由组装（对齐设计文档 12.1）。
  *
- * 依赖注入：App 句柄 + 工作目录。CORS 允许跨域（devworkbench 嵌入场景）。
+ * 依赖注入：App 句柄 + 工作目录。
+ * 安全：先做 Host/Origin 守卫，再回显允许来源的 CORS 头（嵌入场景仅放行本机来源）。
  */
 
-export function buildRouter(app: App): Express {
+export interface RouterOptions {
+  /** 允许的 Host/Origin 主机名；缺省按绑定 127.0.0.1 计算 */
+  allowedHosts?: string[]
+}
+
+export function buildRouter(app: App, options: RouterOptions = {}): Express {
   const router = express()
+  const allowedHosts = options.allowedHosts ?? buildAllowedHosts('127.0.0.1')
   router.use(express.json({ limit: '2mb' }))
-  // CORS（嵌入场景）
+  // Host/Origin 守卫：拒绝跨站请求与 DNS rebinding（WS 握手在 setupChatWs 中同样校验）
+  router.use(hostOriginGuard(allowedHosts))
+  // CORS：只回显允许来源（守卫已校验），不再使用通配 *
   router.use((req, res, next) => {
-    res.setHeader('access-control-allow-origin', '*')
+    const origin = req.headers.origin
+    if (origin) {
+      res.setHeader('access-control-allow-origin', origin)
+      res.setHeader('vary', 'Origin')
+    }
     res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
     res.setHeader('access-control-allow-headers', 'content-type')
     if (req.method === 'OPTIONS') {

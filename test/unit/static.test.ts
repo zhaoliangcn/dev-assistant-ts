@@ -57,6 +57,7 @@ describe('indexPageHandler', () => {
     dir = await setup()
     const res = makeRes()
     indexPageHandler(dir)(makeReq('/'), res)
+    await vi.waitFor(() => expect(res.send).toHaveBeenCalled())
     expect(res.type).toHaveBeenCalledWith('html')
     const page = res.send.mock.calls[0]?.[0] as string
     expect(page).toContain('<!doctype html>')
@@ -70,7 +71,7 @@ describe('indexPageHandler', () => {
     await writeFile(path.join(webDir(dir), 'index.html'), '<h1>自定义前端</h1>', 'utf8')
     const res = makeRes()
     indexPageHandler(dir)(makeReq('/'), res)
-    expect(res.send).toHaveBeenCalledWith('<h1>自定义前端</h1>')
+    await vi.waitFor(() => expect(res.send).toHaveBeenCalledWith('<h1>自定义前端</h1>'))
   })
 })
 
@@ -79,8 +80,8 @@ describe('staticFileHandler', () => {
     dir = await setup()
     const res = makeRes()
     staticFileHandler(dir)(makeReq(''), res)
+    await vi.waitFor(() => expect(res.end).toHaveBeenCalledWith('bad path'))
     expect(res.status).toHaveBeenCalledWith(400)
-    expect(res.end).toHaveBeenCalledWith('bad path')
   })
 
   it('含 .. 的路径 → 400 bad path（含深层穿越与 URL 编码形式）', async () => {
@@ -88,8 +89,8 @@ describe('staticFileHandler', () => {
     for (const fp of ['../etc/passwd', 'a/../../etc/passwd']) {
       const res = makeRes()
       staticFileHandler(dir)(makeReq(fp), res)
+      await vi.waitFor(() => expect(res.end).toHaveBeenCalledWith('bad path'))
       expect(res.status).toHaveBeenCalledWith(400)
-      expect(res.end).toHaveBeenCalledWith('bad path')
     }
   })
 
@@ -100,18 +101,22 @@ describe('staticFileHandler', () => {
     await writeFile(path.join(webDir(dir), 'assets', 'app.css'), 'body{}', 'utf8')
     const resRoot = makeRes()
     staticFileHandler(dir)(makeReq('app.js'), resRoot)
-    expect(resRoot.sendFile).toHaveBeenCalledWith(path.join(webDir(dir), 'app.js'), { dotfiles: 'allow' })
+    await vi.waitFor(() =>
+      expect(resRoot.sendFile).toHaveBeenCalledWith(path.join(webDir(dir), 'app.js'), { dotfiles: 'allow' }),
+    )
     // Express 5 实际下发的是多段数组（回归：数组被 String() 成 "assets,app.css" 会解析到错误路径）
     const resNested = makeRes()
     staticFileHandler(dir)(makeReq(['assets', 'app.css']), resNested)
-    expect(resNested.sendFile).toHaveBeenCalledWith(path.join(webDir(dir), 'assets', 'app.css'), { dotfiles: 'allow' })
+    await vi.waitFor(() =>
+      expect(resNested.sendFile).toHaveBeenCalledWith(path.join(webDir(dir), 'assets', 'app.css'), { dotfiles: 'allow' }),
+    )
   })
 
   it('不存在的文件 → 404 not found', async () => {
     dir = await setup()
     const res = makeRes()
     staticFileHandler(dir)(makeReq('nope.js'), res)
+    await vi.waitFor(() => expect(res.end).toHaveBeenCalledWith('not found'))
     expect(res.status).toHaveBeenCalledWith(404)
-    expect(res.end).toHaveBeenCalledWith('not found')
   })
 })

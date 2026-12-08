@@ -423,7 +423,7 @@ describe('filesRouter（/api/files）', () => {
   it('GET / 目录穿越 400 / 不存在 404 / 传文件 400', async () => {
     const outside = await req(base, 'GET', '/api/files?path=../../etc')
     expect(outside.status).toBe(400)
-    expect(outside.body.error).toBe('路径超出工作目录')
+    expect(outside.body.error).toContain('路径越界')
     expect((await req(base, 'GET', '/api/files?path=nope')).status).toBe(404)
     const notDir = await req(base, 'GET', '/api/files?path=a.txt')
     expect(notDir.status).toBe(400)
@@ -438,7 +438,7 @@ describe('filesRouter（/api/files）', () => {
 
   it('GET /content 参数校验：缺 path / 穿越 / 不存在 / 目录', async () => {
     expect((await req(base, 'GET', '/api/files/content')).body.error).toBe('path 必填')
-    expect((await req(base, 'GET', '/api/files/content?path=../x')).body.error).toBe('路径超出工作目录')
+    expect((await req(base, 'GET', '/api/files/content?path=../x')).body.error).toContain('路径越界')
     expect((await req(base, 'GET', '/api/files/content?path=nope.txt')).status).toBe(404)
     const dirErr = await req(base, 'GET', '/api/files/content?path=sub')
     expect(dirErr.status).toBe(400)
@@ -489,7 +489,7 @@ describe('filesRouter（/api/files）', () => {
   it('POST /save 目录穿越 400', async () => {
     const r = await req(base, 'POST', '/api/files/save', { path: '../escape.txt', content: 'x' })
     expect(r.status).toBe(400)
-    expect(r.body.error).toBe('路径超出工作目录')
+    expect(r.body.error).toContain('路径越界')
   })
 
   it('POST /save 目标是目录时 rename 失败返回 500', async () => {

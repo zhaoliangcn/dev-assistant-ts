@@ -1,7 +1,8 @@
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { nowIso } from '../../persist/events.js'
+import { atomicWrite } from '../../utils/atomic-write.js'
 
 /**
  * 代码库分析会话（对齐设计文档 6.7 分析工具族）。
@@ -153,8 +154,7 @@ export class AnalysisStore {
         recordCount: session.records.length,
       })
     }
-    await mkdir(path.dirname(this.file), { recursive: true })
-    await writeFile(this.file, JSON.stringify(data, null, 2), 'utf8')
+    await atomicWrite(this.file, JSON.stringify(data, null, 2))
   }
 }
 

@@ -207,6 +207,15 @@ describe('runShell', () => {
     expect(r.success).toBe(false)
   })
 
+  it('孙进程持有管道时超时仍能返回（按进程组终止）', async () => {
+    const started = Date.now()
+    // sh 立即退出，但后台 sleep 继承 stdout/stderr 管道：仅杀 sh 会让 close 永不触发
+    const r = await runShell({ command: 'sleep 30 & exit 0', cwd: dir, timeoutMs: 200 })
+    expect(Date.now() - started).toBeLessThan(5_000)
+    expect(r.timedOut).toBe(true)
+    expect(r.success).toBe(false)
+  })
+
   it('stdout 超 100_000 字节被截断', async () => {
     const r = await runShell({ command: 'yes xxxxx | head -c 150000', cwd: dir, timeoutMs: 10_000 })
     expect(r.success).toBe(true)
@@ -362,6 +371,22 @@ describe('HookManager', () => {
       defs,
     )
     expect(out).toEqual(['[hook:inject] 带上下文'])
+  })
+
+  it('collectDenial 识别 DENY 行并返回原因；普通输出不阻断', () => {
+    const result = (name: string, stdout: string) => ({
+      name,
+      success: true,
+      stdout,
+      stderr: '',
+      durationMs: 1,
+      timedOut: false,
+    })
+    expect(HookManager.collectDenial([result('h', 'ok\nDENY: 危险操作')])).toBe('危险操作')
+    expect(HookManager.collectDenial([result('h', 'deny')])).toBe('hook h 拒绝执行')
+    expect(HookManager.collectDenial([result('h', 'denied by policy')])).toBeUndefined()
+    expect(HookManager.collectDenial([result('h', 'ALLOW\n全部正常')])).toBeUndefined()
+    expect(HookManager.collectDenial([])).toBeUndefined()
   })
 })
 

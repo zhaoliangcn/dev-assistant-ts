@@ -17,9 +17,25 @@ import type { App } from '../../src/app.js'
 let dir: string
 const handles: WebServerHandle[] = []
 
-function fakeApp(): { app: App; run: ReturnType<typeof vi.fn>; setOnEvent: ReturnType<typeof vi.fn> } {
-  const run = vi.fn(async (message: string) => ({ success: true, message: `echo:${message}` }))
-  const setOnEvent = vi.fn()
+interface FakeAppHandle {
+  app: App
+  run: ReturnType<typeof vi.fn>
+  setOnEvent: ReturnType<typeof vi.fn>
+  abortCurrent: ReturnType<typeof vi.fn>
+}
+
+function fakeApp(options: { gate?: Promise<void> } = {}): FakeAppHandle {
+  let onEvent: ((event: unknown) => void) | undefined
+  const run = vi.fn(async (message: string) => {
+    // 模拟 Agent 流式事件：用于验证多连接隔离
+    onEvent?.({ kind: 'assistantStreamDelta', content: `stream:${message}` })
+    if (options.gate) await options.gate
+    return { success: true, message: `echo:${message}` }
+  })
+  const setOnEvent = vi.fn((cb: (event: unknown) => void) => {
+    onEvent = cb
+  })
+  const abortCurrent = vi.fn(() => true)
   const app = {
     workingDir: dir,
     sessionId: 'sess-web-1',
@@ -30,8 +46,9 @@ function fakeApp(): { app: App; run: ReturnType<typeof vi.fn>; setOnEvent: Retur
     llm: { activeConfig: () => ({ name: '主模型' }), setActiveByName: () => undefined },
     run,
     setOnEvent,
+    abortCurrent,
   } as unknown as App
-  return { app, run, setOnEvent }
+  return { app, run, setOnEvent, abortCurrent }
 }
 
 async function start(): Promise<WebServerHandle> {
@@ -94,11 +111,11 @@ describe('startWeb 启动与生命周期', () => {
 })
 
 describe('HTTP 路由透传（经 buildRouter）', () => {
-  it('GET /api/status 返回快照字段与 CORS 头', async () => {
+  it('GET /api/status 返回快照字段；无 Origin 时不回显 CORS', async () => {
     const handle = await start()
     const res = await fetch(`${handle.url}/api/status`)
     expect(res.status).toBe(200)
-    expect(res.headers.get('access-control-allow-origin')).toBe('*')
+    expect(res.headers.get('access-control-allow-origin')).toBeNull()
     const body = (await res.json()) as Record<string, unknown>
     expect(body).toMatchObject({
       ok: true,
@@ -216,15 +233,81 @@ describe('/ws/chat 聊天协议', () => {
     await closeWs(ws)
   })
 
-  it('cancel 消息被忽略（不产生新事件）', async () => {
-    const handle = await start()
+  it('未发起任务时 cancel → 提示不由本连接发起，不调用 abort', async () => {
+    const { app, abortCurrent } = fakeApp()
+    const handle = await startWeb({ app, port: 0 })
+    handles.push(handle)
     const { ws, received } = await connect(handle)
     await vi.waitFor(() => expect(received.some((e) => e.type === 'session_ready')).toBe(true))
-    const before = received.length
     ws.send(JSON.stringify({ type: 'cancel' }))
-    await new Promise((resolve) => setTimeout(resolve, 80))
-    expect(received.length).toBe(before)
+    await vi.waitFor(() => expect(received.some((e) => e.type === 'status')).toBe(true))
+    expect(received.find((e) => e.type === 'status')).toEqual({
+      type: 'status',
+      content: '当前没有由本连接发起的任务',
+    })
+    expect(abortCurrent).not.toHaveBeenCalled()
     await closeWs(ws)
+  })
+
+  it('运行中 cancel → 调用 abortCurrent 并提示将在工具边界生效', async () => {
+    let release!: (v: { success: boolean; message: string }) => void
+    const gate = new Promise<{ success: boolean; message: string }>((r) => (release = r))
+    const { app, run, abortCurrent } = fakeApp()
+    run.mockImplementation(async () => gate)
+    const handle = await startWeb({ app, port: 0 })
+    handles.push(handle)
+    const { ws, received } = await connect(handle)
+    await vi.waitFor(() => expect(received.some((e) => e.type === 'session_ready')).toBe(true))
+
+    ws.send(JSON.stringify({ type: 'user_message', content: '长任务' }))
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+    ws.send(JSON.stringify({ type: 'cancel' }))
+    await vi.waitFor(() => expect(abortCurrent).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() =>
+      expect(received.find((e) => e.type === 'status')).toEqual({
+        type: 'status',
+        content: '已请求取消，将在下一工具边界生效',
+      }),
+    )
+
+    release({ success: true, message: '已取消' })
+    await vi.waitFor(() => expect(received.some((e) => e.type === 'done')).toBe(true))
+    await closeWs(ws)
+  })
+
+  it('运行中连接断开 → 自动中止在途任务', async () => {
+    let release!: (v: { success: boolean; message: string }) => void
+    const gate = new Promise<{ success: boolean; message: string }>((r) => (release = r))
+    const { app, run, abortCurrent } = fakeApp()
+    run.mockImplementation(async () => gate)
+    const handle = await startWeb({ app, port: 0 })
+    handles.push(handle)
+    const { ws } = await connect(handle)
+    await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.OPEN))
+
+    ws.send(JSON.stringify({ type: 'user_message', content: '断线任务' }))
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+    await closeWs(ws)
+    await vi.waitFor(() => expect(abortCurrent).toHaveBeenCalledTimes(1))
+    release({ success: true, message: 'ok' })
+  })
+
+  it('多连接隔离：A 的流式事件不会推送到 B', async () => {
+    const { app } = fakeApp()
+    const handle = await startWeb({ app, port: 0 })
+    handles.push(handle)
+    const a = await connect(handle)
+    const b = await connect(handle)
+    await vi.waitFor(() => {
+      expect(a.received.some((e) => e.type === 'session_ready')).toBe(true)
+      expect(b.received.some((e) => e.type === 'session_ready')).toBe(true)
+    })
+
+    a.ws.send(JSON.stringify({ type: 'user_message', content: '来自A' }))
+    await vi.waitFor(() => expect(a.received.some((e) => e.type === 'done')).toBe(true))
+    expect(a.received.some((e) => e.type === 'assistant_stream_delta' && e.delta === 'stream:来自A')).toBe(true)
+    expect(b.received.some((e) => e.type === 'assistant_stream_delta')).toBe(false)
+    await Promise.all([closeWs(a.ws), closeWs(b.ws)])
   })
 
   it('app.run 抛错 → error + done 事件', async () => {

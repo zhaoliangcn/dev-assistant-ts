@@ -119,6 +119,22 @@ export class HookManager {
       .filter((r) => r.success && injectNames.has(r.name) && r.stdout.trim().length > 0)
       .map((r) => `[hook:${r.name}] ${r.stdout.trim()}`)
   }
+
+  /**
+   * 解析 pre-tool 阻断指令：hook stdout 的任一行以 `DENY`（可带 `:` 与原因）开头即阻断。
+   * 对齐 Rust `run_pre_tool DENY` 语义；返回原因文本，未阻断返回 undefined。
+   */
+  static collectDenial(results: HookResult[]): string | undefined {
+    for (const r of results) {
+      for (const line of r.stdout.split(/\r?\n/)) {
+        const text = line.trim()
+        if (!/^deny\b/i.test(text)) continue
+        const reason = text.replace(/^deny\s*:?\s*/i, '').trim()
+        return reason || `hook ${r.name} 拒绝执行`
+      }
+    }
+    return undefined
+  }
 }
 
 export interface HookFireContext {

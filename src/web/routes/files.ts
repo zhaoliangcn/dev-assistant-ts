@@ -1,8 +1,10 @@
 import { Router, type Request, type Response } from 'express'
-import { readFileSync, existsSync, statSync, mkdirSync, writeFileSync, renameSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import fg from 'fast-glob'
 import { AppError } from '../../utils/error.js'
+import { atomicWrite } from '../../utils/atomic-write.js'
+import { resolveInWorkDir } from '../../tools/file/common.js'
 
 /**
  * 文件路由（对齐设计文档 12.1）——项目目录文件浏览。
@@ -21,14 +23,13 @@ const BINARY_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.
 export function filesRouter(workingDir: string): Router {
   const router = Router()
 
-  /** 路径安全解析：必须位于 workingDir 内 */
+  /** 路径安全解析：必须位于 workingDir 内（逐段解析符号链接，断链 fail-closed） */
   function resolveSafe(rel: string): string {
-    const resolved = path.resolve(workingDir, rel || '.')
-    const root = path.resolve(workingDir)
-    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-      throw AppError.Io('路径超出工作目录')
+    try {
+      return resolveInWorkDir(workingDir, rel || '.')
+    } catch (e) {
+      throw AppError.Io(e instanceof Error ? e.message : String(e))
     }
-    return resolved
   }
 
   router.get('/', async (req: Request, res: Response) => {
@@ -40,11 +41,13 @@ export function filesRouter(workingDir: string): Router {
       res.status(400).json({ error: e instanceof AppError ? e.message : String(e) })
       return
     }
-    if (!existsSync(abs)) {
+    let st
+    try {
+      st = await stat(abs)
+    } catch {
       res.status(404).json({ error: '路径不存在' })
       return
     }
-    const st = statSync(abs)
     if (!st.isDirectory()) {
       res.status(400).json({ error: '不是目录' })
       return
@@ -63,7 +66,7 @@ export function filesRouter(workingDir: string): Router {
     res.json({ path: path.relative(workingDir, abs) || '.', entries })
   })
 
-  router.get('/content', (req: Request, res: Response) => {
+  router.get('/content', async (req: Request, res: Response) => {
     const rel = typeof req.query.path === 'string' ? req.query.path : ''
     if (!rel) {
       res.status(400).json({ error: 'path 必填' })
@@ -76,11 +79,13 @@ export function filesRouter(workingDir: string): Router {
       res.status(400).json({ error: e instanceof AppError ? e.message : String(e) })
       return
     }
-    if (!existsSync(abs)) {
+    let st
+    try {
+      st = await stat(abs)
+    } catch {
       res.status(404).json({ error: '文件不存在' })
       return
     }
-    const st = statSync(abs)
     if (st.isDirectory()) {
       res.status(400).json({ error: '是目录，不是文件' })
       return
@@ -94,14 +99,14 @@ export function filesRouter(workingDir: string): Router {
       return
     }
     try {
-      const content = readFileSync(abs, 'utf8')
+      const content = await readFile(abs, 'utf8')
       res.json({ path: rel, content, size: st.size })
     } catch (e) {
       res.status(415).json({ error: `读取失败（可能为二进制）: ${e instanceof Error ? e.message : String(e)}` })
     }
   })
 
-  router.post('/save', (req: Request, res: Response) => {
+  router.post('/save', async (req: Request, res: Response) => {
     const rel = typeof req.body?.path === 'string' ? req.body.path : ''
     const content = typeof req.body?.content === 'string' ? req.body.content : undefined
     if (!rel || content === undefined) {
@@ -116,11 +121,8 @@ export function filesRouter(workingDir: string): Router {
       return
     }
     try {
-      mkdirSync(path.dirname(abs), { recursive: true })
-      // 简单原子写：tmp + rename
-      const tmp = `${abs}.tmp-${Date.now()}`
-      writeFileSync(tmp, content, 'utf8')
-      renameSync(tmp, abs)
+      // 原子写（tmp + rename），避免半写文件
+      await atomicWrite(abs, content)
       res.json({ ok: true, path: rel, bytes: Buffer.byteLength(content) })
     } catch (e) {
       res.status(500).json({ error: e instanceof Error ? e.message : String(e) })

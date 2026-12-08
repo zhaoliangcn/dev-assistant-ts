@@ -45,6 +45,18 @@ describe('classifyCommand', () => {
     expect(classifyCommand('shutdown -h now')).toBe('critical')
     expect(classifyCommand('chmod -R 777 /')).toBe('critical')
   })
+
+  it('rm 长选项与混合选项不绕过 critical 判定', () => {
+    expect(classifyCommand('rm --force /tmp/x')).toBe('critical')
+    expect(classifyCommand('rm --recursive /tmp/x')).toBe('critical')
+    expect(classifyCommand('rm -v --force /tmp/x')).toBe('critical')
+    expect(classifyCommand('rm -v --recursive /tmp/x')).toBe('critical')
+    expect(classifyCommand('rm -Rf /tmp/x')).toBe('critical')
+    expect(classifyCommand('rm /tmp/x -f')).toBe('critical')
+    // 普通 rm 不误判、含 r/f 字母的文件名不误判
+    expect(classifyCommand('rm notes.txt')).toBe('low')
+    expect(classifyCommand('rm some-file.txt')).toBe('low')
+  })
 })
 
 describe('evaluateTool', () => {

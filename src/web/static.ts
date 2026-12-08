@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express'
-import { readFileSync, existsSync } from 'node:fs'
+import { access, readFile } from 'node:fs/promises'
 import path from 'node:path'
 
 /**
@@ -83,20 +83,22 @@ connect();
 `
 
 /** GET / → 页面路由（内置页或托管目录的 index.html） */
-export function indexPageHandler(workingDir: string): (req: Request, res: Response) => void {
-  return (_req, res) => {
+export function indexPageHandler(workingDir: string): (req: Request, res: Response) => Promise<void> {
+  return async (_req, res) => {
     const idx = path.resolve(workingDir, STATIC_DIR, 'index.html')
-    if (existsSync(idx)) {
-      res.type('html').send(readFileSync(idx, 'utf8'))
+    try {
+      res.type('html').send(await readFile(idx, 'utf8'))
       return
+    } catch {
+      // 无自定义首页（或不可读）→ 内置页
     }
     res.type('html').send(BUILTIN_PAGE)
   }
 }
 
 /** /static/* → 托管目录下的静态资源（不存在时 404） */
-export function staticFileHandler(workingDir: string): (req: Request, res: Response) => void {
-  return (req, res) => {
+export function staticFileHandler(workingDir: string): (req: Request, res: Response) => Promise<void> {
+  return async (req, res) => {
     // 必须取通配参数（req.path 含挂载前缀 /static）；Express 5 的命名通配捕获是
     // 多段数组（assets/app.css → ['assets','app.css']），不能直接 String() 否则逗号拼接
     const raw: unknown = req.params.filepath
@@ -107,7 +109,13 @@ export function staticFileHandler(workingDir: string): (req: Request, res: Respo
     }
     const abs = path.resolve(workingDir, STATIC_DIR, rel)
     const root = path.resolve(workingDir, STATIC_DIR)
-    if (!abs.startsWith(root + path.sep) || !existsSync(abs)) {
+    if (!abs.startsWith(root + path.sep)) {
+      res.status(404).end('not found')
+      return
+    }
+    try {
+      await access(abs)
+    } catch {
       res.status(404).end('not found')
       return
     }

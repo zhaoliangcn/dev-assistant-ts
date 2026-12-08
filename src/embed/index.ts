@@ -2,6 +2,7 @@ import { createServer, type Server as HttpServer } from 'node:http'
 import { App } from '../app.js'
 import { buildRouter } from '../web/router.js'
 import { setupChatWs, type ChatAppHandle } from '../web/ws/chat.js'
+import { buildAllowedHosts } from '../web/guard.js'
 import type { AgentEvent, AgentResult } from '../agent/agent.js'
 import type { ProviderConfig } from '../llm/models.js'
 import { AppError } from '../utils/error.js'
@@ -119,6 +120,7 @@ export function createAssistantModule(): AssistantModule {
     setOnEvent: (cb) => {
       wsSink = (e) => cb(e as never)
     },
+    cancel: () => app?.abortCurrent() ?? false,
   }
 
   return {
@@ -142,8 +144,9 @@ export function createAssistantModule(): AssistantModule {
 
       if (options.port !== undefined) {
         const host = options.host ?? '127.0.0.1'
-        httpServer = createServer(buildRouter(app))
-        setupChatWs(httpServer, { getApp: () => wsHandle })
+        const allowedHosts = buildAllowedHosts(host)
+        httpServer = createServer(buildRouter(app, { allowedHosts }))
+        setupChatWs(httpServer, { getApp: () => wsHandle, allowedHosts })
         await new Promise<void>((resolve, reject) => {
           httpServer!.once('error', reject)
           httpServer!.listen(options.port, host, () => {

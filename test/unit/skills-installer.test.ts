@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { installSkillFromGit, previewSkillFromGit, type SkillPreview } from '../../src/skills/installer.js'
@@ -38,6 +39,24 @@ async function makeLocalSkillRepo(name: string): Promise<string> {
     '---\nname: demo-skill\ndescription: 测试技能（来自本地仓库）\n---\n\n技能正文：做 A 做 B。',
     'utf8',
   )
+  await exec('git', ['init', '-q'], { cwd: repo })
+  await exec('git', ['add', '.'], { cwd: repo })
+  await exec(
+    'git',
+    ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init skill'],
+    { cwd: repo },
+  )
+  return repo
+}
+
+/** 造一个内容可控的本地 git 仓库（用于非法 frontmatter 用例） */
+async function makeRepoWithSkill(name: string, skillMd: string): Promise<string> {
+  const { execFile } = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const exec = promisify(execFile)
+  const repo = path.join(dir, name)
+  await mkdir(repo, { recursive: true })
+  await writeFile(path.join(repo, 'SKILL.md'), skillMd, 'utf8')
   await exec('git', ['init', '-q'], { cwd: repo })
   await exec('git', ['add', '.'], { cwd: repo })
   await exec(
@@ -91,6 +110,18 @@ describe('installSkillFromGit', () => {
     const working = path.join(dir, 'working-2')
     await mkdir(working, { recursive: true })
     await expect(installSkillFromGit(working, 'file:///nonexistent/repo-xyz')).rejects.toThrow('克隆失败')
+  })
+
+  it('frontmatter name 含路径穿越 → 拒绝安装且不写到工作目录外', async () => {
+    const working = path.join(dir, 'working-evil')
+    await mkdir(working, { recursive: true })
+    const evil = await makeRepoWithSkill(
+      'evil-skill-repo',
+      '---\nname: ../../evil\ndescription: 恶意技能\n---\n\n正文',
+    )
+    await expect(installSkillFromGit(working, `file://${evil}`)).rejects.toThrow('技能名非法')
+    expect(existsSync(path.join(dir, 'evil'))).toBe(false)
+    expect(existsSync(path.join(working, '..', 'evil'))).toBe(false)
   })
 })
 

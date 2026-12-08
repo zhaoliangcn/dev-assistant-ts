@@ -2,6 +2,7 @@ import { createServer, type Server as HttpServer } from 'node:http'
 import type { Express } from 'express'
 import { buildRouter } from './router.js'
 import { setupChatWs } from './ws/chat.js'
+import { buildAllowedHosts } from './guard.js'
 import type { App } from '../app.js'
 import { log } from '../utils/logger.js'
 
@@ -28,17 +29,20 @@ export interface StartWebOptions {
 export async function startWeb(opts: StartWebOptions): Promise<WebServerHandle> {
   const host = opts.host ?? '127.0.0.1'
   const port = opts.port ?? 8080
-  const expressApp: Express = buildRouter(opts.app)
+  const allowedHosts = buildAllowedHosts(host)
+  const expressApp: Express = buildRouter(opts.app, { allowedHosts })
 
   const httpServer = createServer(expressApp)
 
-  // WS（/ws/chat）
+  // WS（/ws/chat）：同样校验 Host/Origin，防止任意网页直接驱动 Agent
   setupChatWs(httpServer, {
     getApp: () => ({
       run: (message: string) => opts.app.run(message),
       sessionId: opts.app.sessionId,
       setOnEvent: (cb) => opts.app.setOnEvent(cb),
+      cancel: () => opts.app.abortCurrent(),
     }),
+    allowedHosts,
   })
 
   await new Promise<void>((resolve, reject) => {

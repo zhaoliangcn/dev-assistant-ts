@@ -1,11 +1,11 @@
 import type { LlmClient } from '../llm/client.js'
-import type { LlmStreamEvent, ToolCall, TokenUsage } from '../llm/models.js'
+import type { LlmMessage, LlmStreamEvent, ToolCall, TokenUsage } from '../llm/models.js'
 import { ToolRegistry, type ToolContext, type ToolResult } from '../tools/registry.js'
 import { ReadCache, UsageAccumulator } from '../tools/cache.js'
 import type { SecurityEvaluation } from '../security/types.js'
 import type { ApprovalManager } from '../security/approval.js'
 import type { SessionStore } from '../persist/session-store.js'
-import { nowIso } from '../persist/events.js'
+import { nowIso, type SessionEvent } from '../persist/events.js'
 import { HookManager } from '../hooks/manager.js'
 import { ContextManager } from './context.js'
 import { estimateToolsTokens } from './token-counter.js'
@@ -17,6 +17,7 @@ import { approvalScopeKey, evaluateTool as evaluateForAgent } from '../security/
 import { isFinishCall } from '../tools/meta/finish.js'
 import { ensureValidArgsJson } from '../tools/common.js'
 import { AppError } from '../utils/error.js'
+import { redactSensitiveArgs, redactSensitiveText } from '../utils/redact.js'
 import { log } from '../utils/logger.js'
 
 /**
@@ -53,6 +54,8 @@ export interface AgentOptions {
   onEvent?: (event: AgentEvent) => void
   /** 上下文结构变化回调（压缩/重启后触发，供 UI 刷新状态栏） */
   onContextChanged?: () => void
+  /** 恢复会话：回放已持久化的历史事件，重建对话上下文 */
+  resumeEvents?: SessionEvent[]
   /** 审批确认展示（由 approval manager 的 confirm 回调处理，此处仅透传） */
 }
 
@@ -85,6 +88,8 @@ export class Agent {
   private usage = new UsageAccumulator()
   private iterations = 0
   private sinceLastSummary = 0
+  /** 当前运行的取消句柄（WS cancel / 断连中止用） */
+  private currentAbort?: AbortController
 
   constructor(private opts: AgentOptions) {
     this.context = new ContextManager(opts.maxTokens ?? 262_144, opts.systemPrompt)
@@ -98,6 +103,22 @@ export class Agent {
         })),
       ),
     )
+    if (opts.resumeEvents && opts.resumeEvents.length > 0) {
+      replaySessionEvents(this.context, opts.resumeEvents)
+    }
+  }
+
+  /** 中止当前运行（在途 LLM 请求立即中断，工具调用在下一工具边界生效）；返回是否确有在途运行 */
+  abortCurrent(): boolean {
+    const ctrl = this.currentAbort
+    if (!ctrl || ctrl.signal.aborted) return false
+    ctrl.abort()
+    return true
+  }
+
+  /** 是否有运行中的任务 */
+  get isRunning(): boolean {
+    return this.currentAbort !== undefined
   }
 
   get sessionId(): string {
@@ -139,8 +160,18 @@ export class Agent {
     return this.opts.tools
   }
 
-  /** 执行一轮完整任务（用户消息 → 多轮迭代 → 最终回复） */
+  /** 执行一轮完整任务（用户消息 → 多轮迭代 → 最终回复）；可被 abortCurrent 中止 */
   async run(message: string): Promise<AgentResult> {
+    const abort = new AbortController()
+    this.currentAbort = abort
+    try {
+      return await this.runLoop(message, abort)
+    } finally {
+      if (this.currentAbort === abort) this.currentAbort = undefined
+    }
+  }
+
+  private async runLoop(message: string, abort: AbortController): Promise<AgentResult> {
     const { sessionStore, hooks, tools, llm, approval } = this.opts
     const maxIterations = this.opts.maxIterations ?? DEFAULT_MAX_ITERATIONS
     const store = sessionStore
@@ -160,7 +191,6 @@ export class Agent {
       }
     }
 
-    const abort = new AbortController()
     const toolContext: ToolContext = {
       workingDir: this.opts.workingDir,
       cache: this.getCache(),
@@ -283,6 +313,19 @@ export class Agent {
         }
       }
 
+      // 空流守卫：网关 EOF / 模型异常时既无文本也无工具调用，不能当作成功空回复
+      if (!finalText.trim() && pendingToolCalls.length === 0) {
+        const msg = 'LLM 返回了空响应（无文本且无工具调用），可能是网关或模型异常，请重试'
+        store.append({ type: 'system_message', timestamp: nowIso(), sessionId: this.sessionId, content: msg })
+        return {
+          success: false,
+          message: msg,
+          finished: false,
+          iterations: this.iterations,
+          usage: this.usage.snapshot(),
+        }
+      }
+
       // 4. 有工具调用 → 执行
       if (pendingToolCalls.length > 0) {
         // 参数净化：流式输出被截断时 arguments 可能是非法 JSON，
@@ -302,14 +345,16 @@ export class Agent {
         for (const call of pendingToolCalls) {
           const name = call.function.name
 
-          // 工具执行前 hook
+          // 工具执行前 hook；输出 DENY 可阻断该工具（与 Rust run_pre_tool DENY 对齐）
+          let hookDenial: string | undefined
           if (hooks?.isEnabled()) {
-            await hooks.fire('pre-tool', {
+            const preResults = await hooks.fire('pre-tool', {
               cwd: this.opts.workingDir,
               sessionId: this.sessionId,
               tool: name,
               args: call.function.arguments,
             })
+            hookDenial = HookManager.collectDenial(preResults)
           }
 
           // 安全评估 + 审批
@@ -325,31 +370,41 @@ export class Agent {
             sessionId: this.sessionId,
             toolCallId: call.id,
             name,
-            arguments: parseArgsSafe(call.function.arguments),
+            // 落盘前脱敏（凭据类参数不写入会话文件/导出包）
+            arguments: redactSensitiveArgs(parseArgsSafe(call.function.arguments)),
           })
           this.emit({ kind: 'toolCall', call, security })
 
           // 审批回调（注入 registry）
-          const approvalFn =
-            security?.approvalRequirement && security.approvalRequirement.requiresUserConfirmation
-              ? async (ev: SecurityEvaluation): Promise<boolean> => {
-                  const spec = registered?.spec
-                  if (!spec) return true
-                  const parsed = parseArgsSafe(call.function.arguments)
-                  const scope = approvalScopeKey(spec, parsed)
-                  const requirement =
-                    ev.approvalRequirement ?? {
-                      approvalType: 'one-time' as const,
-                      dangerThreshold: ev.dangerLevel,
-                      requiresUserConfirmation: true,
-                      validitySeconds: 0,
-                      scope: 'none' as const,
-                    }
-                  return approval.check(requirement, scope)
-                }
-              : undefined
-
-          const result = await tools.execute(name, call.function.arguments, toolContext, approvalFn)
+          let result: ToolResult
+          if (hookDenial) {
+            result = {
+              success: false,
+              content: `pre-tool hook 阻断: ${hookDenial}`,
+              restartRequested: false,
+              errorCategory: 'permanent',
+            }
+          } else {
+            const approvalFn =
+              security?.approvalRequirement && security.approvalRequirement.requiresUserConfirmation
+                ? async (ev: SecurityEvaluation): Promise<boolean> => {
+                    const spec = registered?.spec
+                    if (!spec) return true
+                    const parsed = parseArgsSafe(call.function.arguments)
+                    const scope = approvalScopeKey(spec, parsed)
+                    const requirement =
+                      ev.approvalRequirement ?? {
+                        approvalType: 'one-time' as const,
+                        dangerThreshold: ev.dangerLevel,
+                        requiresUserConfirmation: true,
+                        validitySeconds: 0,
+                        scope: 'none' as const,
+                      }
+                    return approval.check(requirement, scope)
+                  }
+                : undefined
+            result = await tools.execute(name, call.function.arguments, toolContext, approvalFn)
+          }
 
           store.append({
             type: 'tool_result',
@@ -358,7 +413,8 @@ export class Agent {
             toolCallId: call.id,
             name,
             success: result.success,
-            content: truncateForStore(result.content),
+            // 结果可能包含 .env / 密钥文本，落盘前脱敏
+            content: redactSensitiveText(truncateForStore(result.content)),
           })
           this.emit({ kind: 'toolResult', callId: call.id, name, result })
 
@@ -521,4 +577,99 @@ function truncateForStore(content: string): string {
 /** 回注上下文时截断（比持久化更严格，控制 token） */
 function truncateForContext(content: string): string {
   return content.length > 20_000 ? `${content.slice(0, 20_000)}\n…（输出过长已截断，可用 read_file offset 查看剩余部分）` : content
+}
+
+// ---------------------------------------------------------------------------
+// 会话恢复：把持久化事件回放为 LLM 消息序列
+// ---------------------------------------------------------------------------
+
+interface ReplayRound {
+  text?: string
+  calls: ToolCall[]
+  results: Map<string, string>
+}
+
+/**
+ * 回放已持久化的会话事件，重建上次退出前的上下文（对齐 Rust 的 resume retain）。
+ *
+ * - 从最后一次上下文压缩之后开始回放（更早的消息已不在上下文中）
+ * - 工具调用必须成对：缺少任一 tool_result 的中断轮只保留文本，避免下一轮请求非法
+ * - `会话重启` 系统事件表示上下文已重置，清空此前的消息
+ * - 丢弃首个 user 之前残留的 assistant/tool 消息（压缩或中断边界）
+ */
+function replaySessionEvents(context: ContextManager, events: SessionEvent[]): void {
+  const systemMessages: LlmMessage[] = context.toMessages().filter((m) => m.role === 'system')
+
+  let start = 0
+  for (let i = 0; i < events.length; i++) {
+    if (events[i]?.type === 'context_compression') start = i + 1
+  }
+
+  const replayedSystem: LlmMessage[] = []
+  const body: LlmMessage[] = []
+  let round: ReplayRound | undefined
+
+  const flush = (): void => {
+    if (!round) return
+    const current = round
+    round = undefined
+    if (current.calls.length === 0) {
+      if (current.text !== undefined) body.push({ role: 'assistant', content: current.text })
+      return
+    }
+    const complete = current.calls.every((c) => current.results.has(c.id))
+    if (!complete) {
+      if (current.text) body.push({ role: 'assistant', content: current.text })
+      return
+    }
+    body.push({ role: 'assistant', content: current.text, toolCalls: current.calls })
+    for (const call of current.calls) {
+      body.push({
+        role: 'tool',
+        toolCallId: call.id,
+        content: truncateForContext(current.results.get(call.id) ?? ''),
+      })
+    }
+  }
+
+  for (const ev of events.slice(start)) {
+    switch (ev.type) {
+      case 'user_message':
+        flush()
+        body.push({ role: 'user', content: ev.content })
+        break
+      case 'assistant_message':
+        flush()
+        round = { text: ev.content, calls: [], results: new Map() }
+        break
+      case 'tool_call_request': {
+        if (!round) round = { calls: [], results: new Map() }
+        const args =
+          typeof ev.arguments === 'string' ? ev.arguments : JSON.stringify(ev.arguments ?? {})
+        round.calls.push({ id: ev.toolCallId, function: { name: ev.name, arguments: args } })
+        break
+      }
+      case 'tool_result': {
+        if (!round) round = { calls: [], results: new Map() }
+        round.results.set(ev.toolCallId, ev.content)
+        break
+      }
+      case 'system_message':
+        flush()
+        if (ev.content.startsWith('会话重启')) {
+          body.length = 0
+        } else {
+          replayedSystem.push({ role: 'system', content: ev.content })
+        }
+        break
+      default:
+        // context_compression / summary_saved 是审计元数据，不进入消息序列
+        break
+    }
+  }
+  flush()
+
+  const firstUser = body.findIndex((m) => m.role === 'user')
+  const tail = firstUser === -1 ? [] : body.slice(firstUser)
+  context.resetAndRebuild([...systemMessages, ...replayedSystem], tail)
 }

@@ -46,6 +46,10 @@ export async function installSkillFromGit(
     const fallbackName = path.basename(found === path.join(tmp, 'SKILL.md') ? tmp : sourceDir)
     const skill = parseSkill(fallbackName, text, sourceDir)
     if (!skill) throw new Error('SKILL.md 缺少合法 frontmatter（name/description）')
+    // name 来自远端仓库，必须限制为单段安全目录名（防 ../ 穿越写到工作目录外）
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(skill.name)) {
+      throw new Error(`技能名非法: ${skill.name}（仅允许字母、数字、下划线、连字符，最长 64）`)
+    }
 
     const target = path.resolve(workingDir, '.dev-assistant-skills', skill.name)
     const { access } = await import('node:fs/promises')

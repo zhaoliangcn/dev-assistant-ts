@@ -1,5 +1,5 @@
 import { Router, type Request, type Response } from 'express'
-import { writeFileSync, readFileSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import { SessionStore } from '../../persist/session-store.js'
 import { log } from '../../utils/logger.js'
 
@@ -20,7 +20,7 @@ const STORE_DIR = '.dev-assistant-store'
 /** 会话显示名：sidecar title 优先，否则首条 user 消息截断 */
 async function sessionTitle(workingDir: string, sessionId: string, file: string): Promise<string> {
   try {
-    const sidecar = readFileSync(`${file}.title`, 'utf8').trim()
+    const sidecar = (await readFile(`${file}.title`, 'utf8')).trim()
     if (sidecar) return sidecar
   } catch {
     // 无 title sidecar
@@ -65,19 +65,19 @@ export function sessionsRouter(workingDir: string): Router {
     res.json({ sessionId: target.sessionId, eventCount: events.length, events })
   })
 
-  router.delete('/:id', (req: Request, res: Response) => {
+  router.delete('/:id', async (req: Request, res: Response) => {
     const sessions = SessionStore.listSessions(workingDir, STORE_DIR)
     const target = sessions.find((s) => s.sessionId === req.params.id)
     if (!target) {
       res.status(404).json({ error: `会话不存在: ${req.params.id}` })
       return
     }
-    SessionStore.deleteSession(target.file)
+    await SessionStore.deleteSession(target.file)
     log.info('Web 删除会话', { sessionId: target.sessionId })
     res.json({ ok: true, deleted: target.sessionId })
   })
 
-  router.post('/:id/rename', (req: Request, res: Response) => {
+  router.post('/:id/rename', async (req: Request, res: Response) => {
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : ''
     if (!title) {
       res.status(400).json({ error: 'title 不能为空' })
@@ -90,11 +90,11 @@ export function sessionsRouter(workingDir: string): Router {
       return
     }
     // 覆盖写：rename 语义是最后一次生效，append 会让标题逐次累积
-    writeFileSync(`${target.file}.title`, `${title}\n`)
+    await writeFile(`${target.file}.title`, `${title}\n`, 'utf8')
     res.json({ ok: true, sessionId: target.sessionId, title })
   })
 
-  router.get('/:id/export', (req: Request, res: Response) => {
+  router.get('/:id/export', async (req: Request, res: Response) => {
     const sessions = SessionStore.listSessions(workingDir, STORE_DIR)
     const target = sessions.find((s) => s.sessionId === req.params.id)
     if (!target) {
@@ -103,7 +103,7 @@ export function sessionsRouter(workingDir: string): Router {
     }
     res.setHeader('content-type', 'application/x-ndjson; charset=utf-8')
     res.setHeader('content-disposition', `attachment; filename="${target.sessionId}.jsonl"`)
-    res.send(readFileSync(target.file, 'utf8'))
+    res.send(await readFile(target.file, 'utf8'))
   })
 
   return router

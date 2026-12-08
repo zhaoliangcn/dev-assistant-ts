@@ -95,7 +95,7 @@ describe('SessionStore', () => {
     store.append(ev('user_message', { content: 'x' }))
     store.close()
     const file = store.getFilePath()
-    SessionStore.deleteSession(file)
+    await SessionStore.deleteSession(file)
     const exists = await import('node:fs/promises').then((m) => m.access(file).then(() => true, () => false))
     expect(exists).toBe(false)
   })

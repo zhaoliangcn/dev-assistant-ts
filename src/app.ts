@@ -5,6 +5,7 @@ import { ToolRegistry } from './tools/registry.js'
 import { ReadCache } from './tools/cache.js'
 import { ApprovalManager, type ConfirmHandler } from './security/approval.js'
 import { SessionStore } from './persist/session-store.js'
+import type { SessionEvent } from './persist/events.js'
 import { HookManager } from './hooks/manager.js'
 import { Agent, type AgentEvent, type AgentResult } from './agent/agent.js'
 import { Memory } from './agent/memory.js'
@@ -118,6 +119,7 @@ export class App {
     systemPrompt: string,
     memory: Memory,
     scheduler: SchedulerEngine,
+    resumeEvents?: SessionEvent[],
   ) {
     this.workingDir = opts.workingDir
     this.llm = llm
@@ -143,6 +145,7 @@ export class App {
       systemPrompt,
       memory,
       scheduler,
+      resumeEvents,
     })
     this.agent.setCache(this.cache)
   }
@@ -167,6 +170,18 @@ export class App {
 
     // 会话持久化
     const sessionStore = new SessionStore(workingDir, undefined, opts.resumeFile)
+    // --resume：回放历史事件，真正恢复上次的对话上下文（而非只复用文件）
+    let resumeEvents: SessionEvent[] | undefined
+    if (opts.resumeFile) {
+      try {
+        resumeEvents = await SessionStore.readEvents(opts.resumeFile)
+      } catch (e) {
+        log.warn('恢复会话失败：历史事件不可读，按新会话继续', {
+          file: opts.resumeFile,
+          error: e instanceof Error ? e.message : String(e),
+        })
+      }
+    }
     log.info('会话', { sessionId: sessionStore.sessionId, file: sessionStore.getFilePath() })
 
     // 长期记忆（注入系统提示词）
@@ -205,7 +220,7 @@ export class App {
     }
     const systemPrompt = buildSystemPrompt(promptCtx)
 
-    return new App(opts, llm, tools, sessionStore, hooks, systemPrompt, memory, scheduler)
+    return new App(opts, llm, tools, sessionStore, hooks, systemPrompt, memory, scheduler, resumeEvents)
   }
 
   /** 设置流式事件回调（CLI/UI 注入） */
@@ -224,6 +239,11 @@ export class App {
     } finally {
       this.agentBusy = false
     }
+  }
+
+  /** 中止当前 Agent 运行（WS cancel / 断连用） */
+  abortCurrent(): boolean {
+    return this.agent.abortCurrent()
   }
 
   /** 清理（flush 持久化、关闭连接池、停止调度器） */
